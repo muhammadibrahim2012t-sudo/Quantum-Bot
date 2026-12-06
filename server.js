@@ -11,7 +11,33 @@ const app = express();
 const PORT = process.env.PORT || 8080;
 
 // Static frontend files (also works when running locally).
+
+// Serve Google sitemap for search engine indexing.
+app.get("/sitemap.xml", (req, res) => {
+  res.type("application/xml").send(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://quantum-bot-one.vercel.app/</loc>
+  </url>
+</urlset>`);
+});
+
+// Static frontend files (also works when running locally).
+
+// Serve Google sitemap for search engine indexing.
+app.get("/sitemap.xml", (req, res) => {
+  res.type("application/xml").send(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://quantum-bot-one.vercel.app/</loc>
+  </url>
+</urlset>`);
+});
+
+// Static frontend files (also works when running locally).
 app.use(express.static(__dirname));
+
+
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({
