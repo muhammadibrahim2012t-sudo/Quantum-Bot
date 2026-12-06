@@ -13,6 +13,7 @@
   "dependencies": {
     "@google/genai": "^2.13.0",
     "@google/generative-ai": "^0.21.0",
+    "@vercel/analytics": "^2.0.1",
     "cors": "^2.8.6",
     "dotenv": "^16.6.1",
     "express": "^4.22.2",
