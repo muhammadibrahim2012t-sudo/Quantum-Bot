@@ -1,4 +1,7 @@
+"use strict";
+
 require("dotenv").config();
+
 const express = require("express");
 const path = require("path");
 const crypto = require("crypto");
@@ -10,36 +13,61 @@ const OpenAI = require("openai");
 
 const app = express();
 const PORT = process.env.PORT || 8080;
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
 
-app.get("/sitemap.xml", (req, res) => {
-  res.type("application/xml").send(`<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url>
-    <loc>https://quantum-bot-one.vercel.app/</loc>
-  </url>
-</urlset>`);
-});
+// ------------------------------------------------------------
+// Allowed websites and common middleware
+// ------------------------------------------------------------
+const allowedOrigins = [
+  "https://quantum-bot-one.vercel.app",
+  "https://quantum-bot-admin.vercel.app"
+];
 
-app.use(express.static(__dirname));
 app.use(helmet({ contentSecurityPolicy: false }));
-
 app.use(cors({
-  origin: process.env.ALLOWED_ORIGIN || "*",
-  methods: ["GET", "POST", "OPTIONS"]
+  origin(origin, callback) {
+    // Requests without an Origin header are usually local tools/server calls.
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error("Origin is not allowed by CORS"));
+  },
+  credentials: true,
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"]
 }));
 
-app.use(express.json({ limit: "1mb" }));
+// Image uploads are sent as base64 data URLs to /api/vision.
+app.use(express.json({ limit: "5mb" }));
+app.use(express.static(__dirname, { dotfiles: "ignore" }));
 
-// Redis configuration
-const redisUrl =
-  process.env.KV_REST_API_URL ||
-  process.env.UPSTASH_REDIS_REST_URL;
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Please wait a minute and try again." }
+});
+app.use("/api/", apiLimiter);
 
-const redisToken =
-  process.env.KV_REST_API_TOKEN ||
-  process.env.UPSTASH_REDIS_REST_TOKEN;
+const adminLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many login attempts. Please wait 15 minutes." }
+});
 
-async function redis(...cmd) {
+// ------------------------------------------------------------
+// Redis REST connection (Upstash / Vercel KV)
+// Environment variables:
+// KV_REST_API_URL + KV_REST_API_TOKEN
+// or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
+// ------------------------------------------------------------
+const redisUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const redisToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+
+async function redis(...command) {
   if (!redisUrl || !redisToken) return null;
 
   try {
@@ -49,460 +77,593 @@ async function redis(...cmd) {
         Authorization: `Bearer ${redisToken}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(cmd)
+      body: JSON.stringify(command)
     });
 
     if (!response.ok) return null;
-
-    const data = await response.json();
-    if (data.error) return null;
-
-    return data.result ?? null;
-  } catch {
+    const payload = await response.json();
+    if (payload.error) return null;
+    return payload.result ?? null;
+  } catch (error) {
+    console.error("Redis request failed:", error.message);
     return null;
   }
 }
 
 const utcDay = () => new Date().toISOString().slice(0, 10);
 
+async function recordAiRequest() {
+  // The dashboard reads "chats" as its AI Requests metric.
+  await Promise.all([
+    redis("INCR", "chats"),
+    redis("INCR", `chats:${utcDay()}`)
+  ]);
+}
+
+// ------------------------------------------------------------
+// Admin authentication helpers
+// Environment variables required:
+// ADMIN_USERNAME, ADMIN_PASSWORD, ADMIN_SESSION_SECRET
+// ------------------------------------------------------------
 const ADMIN_COOKIE = "qb_admin_session";
 const VISITOR_COOKIE = "qb_visitor";
 const ADMIN_SESSION_SECONDS = 8 * 60 * 60;
+// ------------------------------------------------------------
+// Cookie helpers
+// ------------------------------------------------------------
+function setCookie(res, name, value, maxAge, sameSite = "Lax") {
+  const options = [
+    `${name}=${encodeURIComponent(value)}`,
+    "Path=/",
+    `Max-Age=${maxAge}`,
+    "HttpOnly",
+    `SameSite=${sameSite}`
+  ];
 
-function safeEqual(a, b) {
-  const left = Buffer.from(String(a));
-  const right = Buffer.from(String(b));
+  if (IS_PRODUCTION) {
+    options.push("Secure");
+  }
 
-  return left.length === right.length &&
-    crypto.timingSafeEqual(left, right);
+  res.append("Set-Cookie", options.join("; "));
 }
 
-function signAdminExpiry(expiry) {
-  return crypto
-    .createHmac("sha256", process.env.ADMIN_SESSION_SECRET || "")
-    .update(String(expiry))
-    .digest("hex");
+function clearCookie(res, name, sameSite = "Lax") {
+  const options = [
+    `${name}=`,
+    "Path=/",
+    "Max-Age=0",
+    "HttpOnly",
+    `SameSite=${sameSite}`
+  ];
+
+  if (IS_PRODUCTION) {
+    options.push("Secure");
+  }
+
+  res.append("Set-Cookie", options.join("; "));
 }
 
-function getCookie(req, name) {
-  const raw = req.headers.cookie || "";
+function getCookie(req, cookieName) {
+  const cookieHeader = req.headers.cookie || "";
 
-  for (const part of raw.split(";")) {
-    const index = part.indexOf("=");
+  for (const item of cookieHeader.split(";")) {
+    const separator = item.indexOf("=");
+    if (separator === -1) continue;
 
-    if (index < 0) continue;
+    const name = item.slice(0, separator).trim();
+    const value = item.slice(separator + 1).trim();
 
-    if (part.slice(0, index).trim() === name) {
-      return decodeURIComponent(part.slice(index + 1).trim());
+    if (name === cookieName) {
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return null;
+      }
     }
   }
 
-  return "";
+  return null;
 }
 
-function isAdmin(req) {
-  const secret = process.env.ADMIN_SESSION_SECRET;
-
-  if (
-    !secret ||
-    !process.env.ADMIN_USERNAME ||
-    !process.env.ADMIN_PASSWORD
-  ) return false;
-
-  const token = getCookie(req, ADMIN_COOKIE);
-  const dot = token.indexOf(".");
-
-  if (dot < 1) return false;
-
-  const expiry = token.slice(0, dot);
-  const signature = token.slice(dot + 1);
-
-  if (!/^\d+$/.test(expiry)) return false;
-
-  if (Number(expiry) <= Math.floor(Date.now() / 1000)) {
+// ------------------------------------------------------------
+// Constant-time comparison
+// ------------------------------------------------------------
+function safeEqual(valueA, valueB) {
+  if (typeof valueA !== "string" || typeof valueB !== "string") {
     return false;
   }
 
-  const expected = signAdminExpiry(expiry);
+  const bufferA = Buffer.from(valueA);
+  const bufferB = Buffer.from(valueB);
 
-  return safeEqual(signature, expected);
-}
-
-function setCookie(res, req, name, value, maxAge, sameSite = "Lax") {
-  const secure =
-    process.env.NODE_ENV === "production" ||
-    req.headers["x-forwarded-proto"] === "https";
-
-  const parts = [
-    `${name}=${encodeURIComponent(value)}`,
-    "Path=/",
-    "HttpOnly",
-    `SameSite=${sameSite}`,
-    `Max-Age=${maxAge}`
-  ];
-
-  if (secure) parts.push("Secure");
-
-  res.setHeader("Set-Cookie", parts.join("; "));
-}
-
-function clearCookie(res, req, name) {
-  setCookie(res, req, name, "", 0, "Strict");
-}
-
-// Record website views
-app.post("/api/analytics/view", async (req, res) => {
-  if (!redisUrl || !redisToken) {
-    return res.status(503).json({
-      error: "Analytics storage is not configured."
-    });
+  if (bufferA.length !== bufferB.length) {
+    return false;
   }
 
-  let visitorId = getCookie(req, VISITOR_COOKIE);
+  return crypto.timingSafeEqual(bufferA, bufferB);
+}
 
-  if (!/^[a-f0-9-]{36}$/i.test(visitorId)) {
-    visitorId = crypto.randomUUID();
-
-    setCookie(
-      res,
-      req,
-      VISITOR_COOKIE,
-      visitorId,
-      60 * 60 * 24 * 365,
-      "Lax"
-    );
-  }
-
-  const day = utcDay();
-
-  const results = await Promise.all([
-    redis("INCR", "views"),
-    redis("INCR", `views:${day}`),
-    redis("PFADD", "unique_visitors", visitorId)
-  ]);
-
-  if (results.some(value => value === null)) {
-    return res.status(503).json({
-      error: "Could not record analytics."
-    });
-  }
-
-  return res.status(204).end();
-});
-
-// Admin login
-app.post("/api/admin/login", async (req, res) => {
-  const username = process.env.ADMIN_USERNAME;
-  const password = process.env.ADMIN_PASSWORD;
+// ------------------------------------------------------------
+// Admin session creation and verification
+// ------------------------------------------------------------
+function createAdminToken() {
   const secret = process.env.ADMIN_SESSION_SECRET;
 
-  if (!username || !password || !secret) {
-    return res.status(503).json({
-      error: "Admin login is not configured on the server."
-    });
+  if (!secret || secret.length < 32) {
+    throw new Error("ADMIN_SESSION_SECRET must be at least 32 characters.");
   }
 
-  const suppliedUsername = String(req.body?.username || "");
-  const suppliedPassword = String(req.body?.password || "");
+  const expiresAt = Math.floor(Date.now() / 1000) + ADMIN_SESSION_SECONDS;
+  const signature = crypto
+    .createHmac("sha256", secret)
+    .update(String(expiresAt))
+    .digest("hex");
 
-  if (
-    !safeEqual(suppliedUsername, username) ||
-    !safeEqual(suppliedPassword, password)
-  ) {
+  return `${expiresAt}.${signature}`;
+}
+
+function verifyAdminToken(token) {
+  const secret = process.env.ADMIN_SESSION_SECRET;
+
+  if (!secret || secret.length < 32 || !token) {
+    return false;
+  }
+
+  const parts = token.split(".");
+  if (parts.length !== 2) return false;
+
+  const [expiresAt, suppliedSignature] = parts;
+  const expiry = Number(expiresAt);
+
+  if (!Number.isSafeInteger(expiry)) return false;
+  if (expiry <= Math.floor(Date.now() / 1000)) return false;
+
+  const expectedSignature = crypto
+    .createHmac("sha256", secret)
+    .update(String(expiry))
+    .digest("hex");
+
+  return safeEqual(suppliedSignature, expectedSignature);
+}
+
+function requireAdmin(req, res, next) {
+  const token = getCookie(req, ADMIN_COOKIE);
+
+  if (!verifyAdminToken(token)) {
     return res.status(401).json({
-      error: "Incorrect username or password."
+      success: false,
+      error: "Unauthorized. Please log in again."
     });
   }
 
-  const expiry = String(
-    Math.floor(Date.now() / 1000) + ADMIN_SESSION_SECONDS
-  );
-
-  const token = `${expiry}.${signAdminExpiry(expiry)}`;
-
-  setCookie(
-    res,
-    req,
-    ADMIN_COOKIE,
-    token,
-    ADMIN_SESSION_SECONDS,
-    "Strict"
-  );
-
-  return res.json({ ok: true });
-});
-
-// Admin dashboard statistics
-app.get("/api/admin/stats", async (req, res) => {
-  if (!isAdmin(req)) {
-    return res.status(401).json({
-      error: "Administrator session required."
-    });
-  }
-
-  if (!redisUrl || !redisToken) {
-    return res.status(503).json({
-      error: "Analytics storage is not configured."
-    });
-  }
-
-  const ping = await redis("PING");
-
-  if (ping === null) {
-    return res.status(503).json({
-      error: "Could not connect to Redis. Check your Redis environment variables."
-    });
-  }
-
-  const day = utcDay();
-
-  const [
-    totalViews,
-    aiRequests,
-    uniqueVisitors,
-    todayViews
-  ] = await Promise.all([
-    redis("GET", "views"),
-    redis("GET", "chats"),
-    redis("PFCOUNT", "unique_visitors"),
-    redis("GET", `views:${day}`)
-  ]);
-
-  return res.json({
-    totalViews: Number(totalViews) || 0,
-    aiRequests: Number(aiRequests) || 0,
-    uniqueVisitors: Number(uniqueVisitors) || 0,
-    todayViews: Number(todayViews) || 0,
-    updatedAt: new Date().toISOString()
-  });
-});
-
-// Admin logout
-app.post("/api/admin/logout", (req, res) => {
-  clearCookie(res, req, ADMIN_COOKIE);
-  return res.json({ ok: true });
-});
-// API rate limiting
-const limiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {
-    error: "Too many requests. Please wait a minute and try again."
-  }
-});
-
-app.use("/api/", limiter);
-
-// Main website
+  next();
+}
+// ------------------------------------------------------------
+// Main website routes
+// ------------------------------------------------------------
 app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, "index.html"));
 });
 
-// Health check
-app.get("/health", (req, res) => {
-  res.status(200).send("ok");
+app.get("/sitemap.xml", (req, res) => {
+  res.type("application/xml");
+  res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://quantum-bot-one.vercel.app/</loc>
+  </url>
+</urlset>`);
 });
 
-// Quantum Bot chat endpoint
-app.post("/api/chat", async (req, res) => {
+app.get("/health", (req, res) => {
+  res.json({
+    status: "online",
+    service: "Quantum Bot",
+    timestamp: new Date().toISOString()
+  });
+});
+
+// ------------------------------------------------------------
+// Visitor analytics
+// ------------------------------------------------------------
+app.post("/api/analytics/view", async (req, res) => {
   try {
-    const {
-      provider = "Google Gemini",
-      apiKey,
-      messages
-    } = req.body || {};
+    let visitorId = getCookie(req, VISITOR_COOKIE);
 
-    if (!Array.isArray(messages) || messages.length === 0) {
-      return res.status(400).json({
-        error: "Messages array is required"
-      });
-    }
+    if (!visitorId) {
+      visitorId = crypto.randomUUID();
 
-    const key =
-      process.env.GEMINI_API_KEY ||
-      process.env.OPENAI_API_KEY ||
-      apiKey;
-
-    if (!key) {
-      return res.status(401).json({
-        error: "No API key configured on the server."
-      });
-    }
-
-    let reply = "";
-
-    if (provider === "Google Gemini" || provider === "Gemini") {
-      const genAI = new GoogleGenerativeAI(key);
-
-      const model = genAI.getGenerativeModel({
-        model: "gemini-2.5-flash"
-      });
-
-      const history = messages.slice(0, -1).map(m => ({
-        role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: String(m.content || "") }]
-      }));
-
-      const chat = model.startChat({ history });
-
-      const result = await chat.sendMessage(
-        String(messages[messages.length - 1].content || "")
+      setCookie(
+        res,
+        VISITOR_COOKIE,
+        visitorId,
+        60 * 60 * 24 * 365,
+        "Lax"
       );
 
-      reply = result.response.text();
-
-    } else if (provider === "OpenAI") {
-      const openai = new OpenAI({ apiKey: key });
-
-      const completion = await openai.chat.completions.create({
-        model: "gpt-4o-mini",
-        messages: messages.map(m => ({
-          role: m.role,
-          content: m.content
-        }))
-      });
-
-      reply = completion.choices[0].message.content || "";
-
-    } else {
-      return res.status(400).json({
-        error: `Provider "${provider}" is not supported.`
-      });
+      await redis("PFADD", "unique_visitors", visitorId);
     }
 
     await Promise.all([
-      redis("INCR", "chats"),
-      redis("INCR", `chats:${utcDay()}`)
+      redis("INCR", "views"),
+      redis("INCR", `views:${utcDay()}`)
     ]);
 
-    return res.json({ message: reply.trim() });
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Analytics error:", error.message);
+    res.status(500).json({ success: false });
+  }
+});
 
-  } catch (err) {
-    console.error("Quantum chat error:", err);
+// ------------------------------------------------------------
+// Admin login
+// ------------------------------------------------------------
+app.post("/api/admin/login", adminLoginLimiter, (req, res) => {
+  try {
+    const { username, password } = req.body || {};
 
-    return res.status(500).json({
-      error: "The chat request failed. Please try again."
+    const correctUsername = process.env.ADMIN_USERNAME;
+    const correctPassword = process.env.ADMIN_PASSWORD;
+
+    if (!correctUsername || !correctPassword) {
+      return res.status(500).json({
+        success: false,
+        error: "Admin login is not configured on the server."
+      });
+    }
+
+    if (
+      !safeEqual(String(username || ""), correctUsername) ||
+      !safeEqual(String(password || ""), correctPassword)
+    ) {
+      return res.status(401).json({
+        success: false,
+        error: "Incorrect username or password."
+      });
+    }
+
+    const token = createAdminToken();
+
+    // Separate Vercel domains require SameSite=None and Secure.
+    setCookie(
+      res,
+      ADMIN_COOKIE,
+      token,
+      ADMIN_SESSION_SECONDS,
+      "None"
+    );
+
+    res.json({
+      success: true,
+      message: "Admin login successful."
+    });
+  } catch (error) {
+    console.error("Admin login error:", error.message);
+    res.status(500).json({
+      success: false,
+      error: "Unable to complete admin login."
     });
   }
 });
 
-// Image generation
-app.post(["/api/image", "/api/images/generate"], async (req, res) => {
-  try {
-    const prompt =
-      typeof req.body?.prompt === "string"
-        ? req.body.prompt.trim()
-        : "";
+// ------------------------------------------------------------
+// Admin logout
+// ------------------------------------------------------------
+app.post("/api/admin/logout", (req, res) => {
+  clearCookie(res, ADMIN_COOKIE, "None");
 
-    if (!prompt) {
+  res.json({
+    success: true,
+    message: "Logged out successfully."
+  });
+});
+// ------------------------------------------------------------
+// Admin dashboard statistics
+// ------------------------------------------------------------
+app.get("/api/admin/stats", requireAdmin, async (req, res) => {
+  try {
+    const today = utcDay();
+
+    const [views, chats, visitors, todayViews, todayChats] =
+      await Promise.all([
+        redis("GET", "views"),
+        redis("GET", "chats"),
+        redis("PFCOUNT", "unique_visitors"),
+        redis("GET", `views:${today}`),
+        redis("GET", `chats:${today}`)
+      ]);
+
+    res.json({
+      success: true,
+      stats: {
+        totalViews: Number(views || 0),
+        totalAiRequests: Number(chats || 0),
+        uniqueVisitors: Number(visitors || 0),
+        todayViews: Number(todayViews || 0),
+        todayAiRequests: Number(todayChats || 0)
+      }
+    });
+  } catch (error) {
+    console.error("Admin stats error:", error.message);
+    res.status(500).json({
+      success: false,
+      error: "Unable to load dashboard statistics."
+    });
+  }
+});
+
+// ------------------------------------------------------------
+// AI chat endpoint
+// Uses server-side API keys only.
+// Supported providers: Gemini and OpenAI.
+// ------------------------------------------------------------
+app.post("/api/chat", async (req, res) => {
+  try {
+    const { messages, provider } = req.body || {};
+
+    if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({
-        error: "Please enter an image description."
+        success: false,
+        error: "Please provide a message."
+      });
+    }
+
+    const cleanMessages = messages
+      .filter(message =>
+        message &&
+        ["user", "assistant", "system"].includes(message.role) &&
+        typeof message.content === "string" &&
+        message.content.trim()
+      )
+      .map(message => ({
+        role: message.role,
+        content: message.content.trim()
+      }));
+
+    if (cleanMessages.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: "No valid messages were provided."
+      });
+    }
+
+    const selectedProvider = String(provider || "Gemini").toLowerCase();
+
+    let answer = "";
+
+    // ---------------- Gemini ----------------
+    if (
+      selectedProvider === "gemini" ||
+      selectedProvider === "google" ||
+      selectedProvider === "google gemini"
+    ) {
+      const apiKey = process.env.GEMINI_API_KEY;
+
+      if (!apiKey) {
+        return res.status(500).json({
+          success: false,
+          error: "Gemini API key is not configured on the server."
+        });
+      }
+
+      const genAI = new GoogleGenerativeAI(apiKey);
+      const model = genAI.getGenerativeModel({
+        model: "gemini-2.5-flash"
+      });
+
+      const systemMessage = cleanMessages.find(
+        message => message.role === "system"
+      );
+
+      const conversation = cleanMessages
+        .filter(message => message.role !== "system")
+        .map(message => ({
+          role: message.role === "assistant" ? "model" : "user",
+          parts: [{ text: message.content }]
+        }));
+
+      const prompt = [
+        systemMessage ? systemMessage.content : "",
+        ...conversation.map(message => message.parts[0].text)
+      ].filter(Boolean).join("\n\n");
+
+      const result = await model.generateContent(prompt);
+      answer = result.response.text();
+    }
+
+    // ---------------- OpenAI ----------------
+    else if (
+      selectedProvider === "openai" ||
+      selectedProvider === "chatgpt"
+    ) {
+      const apiKey = process.env.OPENAI_API_KEY;
+
+      if (!apiKey) {
+        return res.status(500).json({
+          success: false,
+          error: "OpenAI API key is not configured on the server."
+        });
+      }
+
+      const openai = new OpenAI({ apiKey });
+
+      const completion = await openai.chat.completions.create({
+        model: "gpt-4o-mini",
+        messages: cleanMessages.map(message => ({
+          role: message.role,
+          content: message.content
+        }))
+      });
+
+      answer =
+        completion.choices?.[0]?.message?.content || "";
+    }
+
+    // ---------------- Invalid provider ----------------
+    else {
+      return res.status(400).json({
+        success: false,
+        error: "Unsupported AI provider."
+      });
+    }
+
+    if (!answer) {
+      return res.status(502).json({
+        success: false,
+        error: "The AI provider returned an empty response."
+      });
+    }
+
+    await recordAiRequest();
+
+    res.json({
+      success: true,
+      response: answer
+    });
+
+  } catch (error) {
+    console.error("Chat API error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      error: "The AI request failed. Please try again."
+    });
+  }
+});
+// ------------------------------------------------------------
+// AI image generation
+// Uses Pollinations.
+// Environment variables:
+// POLLINATIONS_URL (optional)
+// POLLINATIONS_MODEL (optional)
+// POLLINATIONS_TOKEN (optional)
+// ------------------------------------------------------------
+app.post("/api/images/generate", async (req, res) => {
+  try {
+    const { prompt } = req.body || {};
+
+    if (typeof prompt !== "string" || !prompt.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: "Please enter an image prompt."
       });
     }
 
     if (prompt.length > 1000) {
       return res.status(400).json({
-        error: "Image descriptions must be 1,000 characters or fewer."
+        success: false,
+        error: "The image prompt is too long."
       });
     }
 
-    const base =
+    const baseUrl = (
       process.env.POLLINATIONS_URL ||
-      "https://image.pollinations.ai/prompt";
+      "https://image.pollinations.ai/prompt"
+    ).replace(/\/+$/, "");
 
-    const params = new URLSearchParams({
-      model: process.env.POLLINATIONS_MODEL || "flux",
-      width: "1024",
-      height: "1024",
-      nologo: "true",
-      seed: String(Math.floor(Math.random() * 1e9))
-    });
+    const model = process.env.POLLINATIONS_MODEL || "flux";
+    const imageUrl = new URL(
+      `${baseUrl}/${encodeURIComponent(prompt.trim())}`
+    );
 
-    const url =
-      `${base}/${encodeURIComponent(prompt)}?${params.toString()}`;
+    imageUrl.searchParams.set("width", "1024");
+    imageUrl.searchParams.set("height", "1024");
+    imageUrl.searchParams.set("model", model);
+    imageUrl.searchParams.set("nologo", "true");
 
     const headers = {};
 
     if (process.env.POLLINATIONS_TOKEN) {
-      headers.Authorization =
-        `Bearer ${process.env.POLLINATIONS_TOKEN}`;
+      headers.Authorization = `Bearer ${process.env.POLLINATIONS_TOKEN}`;
     }
 
     const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 55000);
 
-    const timer = setTimeout(
-      () => controller.abort(),
-      55000
-    );
-
-    let upstream;
+    let imageResponse;
 
     try {
-      upstream = await fetch(url, {
+      imageResponse = await fetch(imageUrl, {
+        method: "GET",
         headers,
         signal: controller.signal
       });
     } finally {
-      clearTimeout(timer);
+      clearTimeout(timeout);
     }
 
-    if (upstream.status === 429) {
-      return res.status(429).json({
-        error: "The free image service is busy. Try again shortly."
-      });
+    if (!imageResponse.ok) {
+      throw new Error(`Image provider returned ${imageResponse.status}`);
     }
 
-    if (!upstream.ok) {
-      return res.status(502).json({
-        error: `The image service returned an error (${upstream.status}).`
-      });
-    }
-
-    const contentType =
-      (upstream.headers.get("content-type") || "")
-        .split(";")[0];
+    const contentType = imageResponse.headers.get("content-type") || "";
 
     if (!contentType.startsWith("image/")) {
-      return res.status(502).json({
-        error: "The image service did not return an image."
-      });
+      throw new Error("The image provider did not return an image.");
     }
 
-    const buffer = Buffer.from(
-      await upstream.arrayBuffer()
+    const imageBuffer = Buffer.from(
+      await imageResponse.arrayBuffer()
     );
 
-    await Promise.all([
-      redis("INCR", "chats"),
-      redis("INCR", `chats:${utcDay()}`)
-    ]);
-
-    return res.json({
-      image: `data:${contentType};base64,${buffer.toString("base64")}`
-    });
-
-  } catch (err) {
-    console.error("Quantum image generation error:", err);
-
-    if (err && err.name === "AbortError") {
-      return res.status(504).json({
-        error: "Image generation took too long. Please try again."
-      });
+    if (!imageBuffer.length || imageBuffer.length > 10 * 1024 * 1024) {
+      throw new Error("The generated image is empty or too large.");
     }
 
-    return res.status(500).json({
-      error: "Image generation failed. Check your Vercel logs."
+    await recordAiRequest();
+
+    res.json({
+      success: true,
+      image: `data:${contentType};base64,${imageBuffer.toString("base64")}`
+    });
+
+  } catch (error) {
+    console.error("Image generation error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      error: error.name === "AbortError"
+        ? "Image generation timed out. Please try again."
+        : "Image generation failed. Please try again."
     });
   }
 });
 
-// Export app for Vercel and local Node.js
+// ------------------------------------------------------------
+// Not found handler
+// ------------------------------------------------------------
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: "Route not found."
+  });
+});
+
+// ------------------------------------------------------------
+// Final error handler
+// ------------------------------------------------------------
+app.use((error, req, res, next) => {
+  console.error("Server error:", error.message);
+
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  res.status(500).json({
+    success: false,
+    error: "An unexpected server error occurred."
+  });
+});
+
+// ------------------------------------------------------------
+// Export Express app for Vercel
+// Also supports local testing.
+// ------------------------------------------------------------
 module.exports = app;
 
 if (require.main === module) {
   app.listen(PORT, () => {
-    console.log(`Quantum Backend live on port ${PORT}`);
+    console.log(`Quantum Bot running on port ${PORT}`);
   });
 }
