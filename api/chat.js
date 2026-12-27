@@ -10,31 +10,36 @@ export default async function handler(req, res) {
 
   try {
     const apiKey = process.env.XAI_API_KEY;
-    const model = process.env.XAI_MODEL || "grok-4.7";
+    const model = process.env.XAI_MODEL || "grok-4.1-fast";
 
     if (!apiKey) {
       return res.status(500).json({
-        error: "Grok API key is missing."
+        error: "XAI_API_KEY is missing."
       });
     }
 
     const messages = (req.body?.messages || [])
       .slice(-15)
-      .map((m) => ({
-        role: ["system", "user", "assistant"].includes(m.role)
-          ? m.role
-          : "user",
-        content: String(m.content ?? m.text ?? "").slice(0, 5000)
+      .filter(m =>
+        ["system", "user", "assistant"].includes(m.role)
+      )
+      .map(m => ({
+        role: m.role,
+        content: String(m.content ?? m.text ?? "")
+          .slice(0, 5000)
       }));
 
     if (!messages.some(m => m.role === "user")) {
       return res.status(400).json({
-        error: "No message."
+        error: "No valid user message."
       });
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25000);
+
+    const timeout = setTimeout(() => {
+      controller.abort();
+    }, 30000);
 
     let response;
 
@@ -50,7 +55,7 @@ export default async function handler(req, res) {
           body: JSON.stringify({
             model,
             messages,
-            max_completion_tokens: 1024,
+            max_tokens: 1024,
             stream: false
           }),
           signal: controller.signal
@@ -62,20 +67,37 @@ export default async function handler(req, res) {
 
     const data = await response.json().catch(() => ({}));
 
-    const message =
-      data.choices?.[0]?.message?.content;
+    const choice = data.choices?.[0];
+    const message = choice?.message?.content;
 
-    if (!response.ok || typeof message !== "string" || !message.trim()) {
+    console.log("Grok diagnostic:", {
+      status: response.status,
+      responseModel: data.model,
+      finishReason: choice?.finish_reason,
+      hasToolCalls: !!choice?.message?.tool_calls,
+      hasChoices: Array.isArray(data.choices),
+      usage: data.usage,
+      providerError: data.error?.message
+    });
+
+    if (!response.ok) {
       await count("errors");
 
-      console.error("Grok API error:", {
+      return res.status(502).json({
+        error: data.error?.message || "Grok API request failed.",
         status: response.status,
-        message: data.error?.message || "Empty response",
-        model
+        responseModel: data.model || model
       });
+    }
+
+    if (typeof message !== "string" || !message.trim()) {
+      await count("errors");
 
       return res.status(502).json({
-        error: data.error?.message || "Grok returned an empty response."
+        error: "Grok returned no text.",
+        finishReason: choice?.finish_reason || "unknown",
+        hasToolCalls: !!choice?.message?.tool_calls,
+        responseModel: data.model || model
       });
     }
 
@@ -94,7 +116,7 @@ export default async function handler(req, res) {
       error.name === "AbortError" ? 504 : 500
     ).json({
       error: error.name === "AbortError"
-        ? "Grok took too long to respond. Please try again."
+        ? "Grok request timed out."
         : "Internal AI server error."
     });
   }
