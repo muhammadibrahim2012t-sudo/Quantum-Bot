@@ -3,19 +3,20 @@ import { count } from "./_redis.js";
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed." });
+    return res.status(405).json({
+      error: "Method not allowed."
+    });
   }
 
   try {
     const apiKeys = [
-  process.env.GEMINI_API_KEY,
-  process.env.GEMINI_API_KEY_2
-].filter(Boolean);
+      process.env.GEMINI_API_KEY,
+      process.env.GEMINI_API_KEY_2
+    ].filter(Boolean);
 
-    if (!apiKey) {
-      console.error("GEMINI_API_KEY is missing.");
+    if (apiKeys.length === 0) {
       return res.status(500).json({
-        error: "Gemini API key is not configured on the server."
+        error: "No Gemini API keys configured."
       });
     }
 
@@ -31,48 +32,77 @@ export default async function handler(req, res) {
       }));
 
     if (!contents.length) {
-      return res.status(400).json({ error: "No message." });
+      return res.status(400).json({
+        error: "No message."
+      });
     }
 
     const model =
       process.env.GEMINI_MODEL || "gemini-flash-latest";
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey
-        },
-        body: JSON.stringify({ contents })
+    let lastError = "All Gemini API keys failed.";
+
+    for (const apiKey of apiKeys) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const response = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-goog-api-key": apiKey
+              },
+              body: JSON.stringify({ contents })
+            }
+          );
+
+          const data = await response.json().catch(() => ({}));
+
+          const message = data.candidates?.[0]?.content?.parts
+            ?.map((p) => p.text || "")
+            .join("");
+
+          if (response.ok && message?.trim()) {
+            await count("chats");
+            return res.json({
+              message: message.trim()
+            });
+          }
+
+          lastError =
+            data.error?.message || "Gemini returned an empty response.";
+
+          console.error("Gemini request failed:", {
+            status: response.status,
+            model
+          });
+
+          // Retry only temporary server overloads.
+          if (
+            response.status !== 429 &&
+            response.status < 500
+          ) {
+            break;
+          }
+
+          if (attempt === 0) {
+            await new Promise(resolve =>
+              setTimeout(resolve, 1000)
+            );
+          }
+        } catch (error) {
+          lastError = error.message;
+          break;
+        }
       }
-    );
-
-    const data = await response.json().catch(() => ({}));
-
-    const message = data.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || "")
-      .join("");
-
-    if (!response.ok || !message) {
-      await count("errors");
-
-      console.error("Gemini API error:", {
-        status: response.status,
-        message: data.error?.message || "Empty response",
-        model
-      });
-
-      return res.status(502).json({
-        error: data.error?.message ||
-          "Gemini returned an empty response."
-      });
     }
 
-    await count("chats");
+    await count("errors");
 
-    return res.json({ message });
+    return res.status(502).json({
+      error: lastError
+    });
 
   } catch (error) {
     console.error("Chat endpoint error:", error.message);
