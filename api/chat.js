@@ -9,12 +9,12 @@ export default async function handler(req, res) {
   }
 
   try {
-    const apiKey = process.env.XAI_API_KEY;
-    const model = process.env.XAI_MODEL || "grok-4.1-fast";
+    const apiKey = process.env.DEEPSEEK_API_KEY;
+    const model = process.env.DEEPSEEK_MODEL || "deepseek-flash";
 
     if (!apiKey) {
       return res.status(500).json({
-        error: "XAI_API_KEY is missing."
+        error: "DEEPSEEK_API_KEY is missing."
       });
     }
 
@@ -36,16 +36,13 @@ export default async function handler(req, res) {
     }
 
     const controller = new AbortController();
-
-    const timeout = setTimeout(() => {
-      controller.abort();
-    }, 30000);
+    const timeout = setTimeout(() => controller.abort(), 30000);
 
     let response;
 
     try {
       response = await fetch(
-        "https://api.x.ai/v1/chat/completions",
+        "https://api.deepseek.com/chat/completions",
         {
           method: "POST",
           headers: {
@@ -56,6 +53,7 @@ export default async function handler(req, res) {
             model,
             messages,
             max_tokens: 1024,
+            thinking: { type: "disabled" },
             stream: false
           }),
           signal: controller.signal
@@ -66,27 +64,19 @@ export default async function handler(req, res) {
     }
 
     const data = await response.json().catch(() => ({}));
-
-    const choice = data.choices?.[0];
-    const message = choice?.message?.content;
-
-    console.log("Grok diagnostic:", {
-      status: response.status,
-      responseModel: data.model,
-      finishReason: choice?.finish_reason,
-      hasToolCalls: !!choice?.message?.tool_calls,
-      hasChoices: Array.isArray(data.choices),
-      usage: data.usage,
-      providerError: data.error?.message
-    });
+    const message = data.choices?.[0]?.message?.content;
 
     if (!response.ok) {
       await count("errors");
 
-      return res.status(502).json({
-        error: data.error?.message || "Grok API request failed.",
+      console.error("DeepSeek API error:", {
         status: response.status,
-        responseModel: data.model || model
+        error: data.error?.message
+      });
+
+      return res.status(502).json({
+        error: data.error?.message || "DeepSeek API request failed.",
+        status: response.status
       });
     }
 
@@ -94,10 +84,7 @@ export default async function handler(req, res) {
       await count("errors");
 
       return res.status(502).json({
-        error: "Grok returned no text.",
-        finishReason: choice?.finish_reason || "unknown",
-        hasToolCalls: !!choice?.message?.tool_calls,
-        responseModel: data.model || model
+        error: "DeepSeek returned no text."
       });
     }
 
@@ -108,7 +95,7 @@ export default async function handler(req, res) {
     });
 
   } catch (error) {
-    console.error("Grok server error:", error.message);
+    console.error("DeepSeek server error:", error.message);
 
     await count("errors");
 
@@ -116,7 +103,7 @@ export default async function handler(req, res) {
       error.name === "AbortError" ? 504 : 500
     ).json({
       error: error.name === "AbortError"
-        ? "Grok request timed out."
+        ? "DeepSeek request timed out."
         : "Internal AI server error."
     });
   }
