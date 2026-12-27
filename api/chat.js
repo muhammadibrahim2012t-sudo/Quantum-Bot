@@ -7,7 +7,10 @@ export default async function handler(req, res) {
   }
 
   try {
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKeys = [
+  process.env.GEMINI_API_KEY,
+  process.env.GEMINI_API_KEY_2
+].filter(Boolean);
 
     if (!apiKey) {
       console.error("GEMINI_API_KEY is missing.");
