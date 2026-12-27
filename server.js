@@ -105,64 +105,87 @@ app.post("/api/chat", async (req, res) => {
   }
 });
 
-// Free image generation via Pollinations.ai (no API key required).
+// Free image generation via Cloudflare FLUX.1 schnell.
+
+// Cloudflare FLUX.1 schnell image generation
 app.post(["/api/image", "/api/images/generate"], async (req, res) => {
-  try {
-    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
-    if (!prompt) return res.status(400).json({ error: "Please enter an image description." });
-    if (prompt.length > 1000) {
-      return res.status(400).json({ error: "Image descriptions must be 1,000 characters or fewer." });
-    }
+  const prompt = typeof req.body?.prompt === "string"
+    ? req.body.prompt.trim()
+    : "";
 
-    const base = process.env.POLLINATIONS_URL || "https://image.pollinations.ai/prompt";
-    const params = new URLSearchParams({
-      model: process.env.POLLINATIONS_MODEL || "flux",
-      width: "1024",
-      height: "1024",
-      nologo: "true",
-      seed: String(Math.floor(Math.random() * 1e9))
+  if (!prompt) {
+    return res.status(400).json({
+      error: "Please enter an image description."
     });
-    const url = `${base}/${encodeURIComponent(prompt)}?${params.toString()}`;
+  }
 
-    // Optional: a Pollinations token raises rate limits. Not required.
-    const headers = {};
-    if (process.env.POLLINATIONS_TOKEN) {
-      headers.Authorization = `Bearer ${process.env.POLLINATIONS_TOKEN}`;
+  if (prompt.length > 1000) {
+    return res.status(400).json({
+      error: "Image descriptions must be 1,000 characters or fewer."
+    });
+  }
+
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+  const apiToken = process.env.CLOUDFLARE_API_TOKEN;
+
+  if (!accountId || !apiToken) {
+    return res.status(500).json({
+      error: "Cloudflare credentials are not configured."
+    });
+  }
+
+  const model = "@cf/black-forest-labs/flux-1-schnell";
+
+  const url =
+    `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 55000);
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        prompt,
+        steps: 4
+      }),
+      signal: controller.signal
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok || !data.success || !data.result?.image) {
+      console.error("Cloudflare image error:", data.errors);
+
+      return res.status(response.status === 429 ? 429 : 502).json({
+        error: response.status === 429
+          ? "Image generation limit reached. Please try again later."
+          : "Cloudflare could not generate your image. Please try again."
+      });
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 55000);
-    let upstream;
-    try {
-      upstream = await fetch(url, { headers, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
+    return res.json({
+      image: `data:image/jpeg;base64,${data.result.image}`
+    });
 
-    if (upstream.status === 429) {
-      return res.status(429).json({ error: "The free image service is busy. Wait about 15 seconds and try again." });
-    }
-    if (!upstream.ok) {
-      console.error("Pollinations returned status", upstream.status);
-      return res.status(502).json({ error: `The image service returned an error (${upstream.status}). Please try again.` });
-    }
-
-    const contentType = (upstream.headers.get("content-type") || "").split(";")[0];
-    if (!contentType.startsWith("image/")) {
-      console.error("Pollinations returned non-image content:", contentType);
-      return res.status(502).json({ error: "The image service did not return an image. Please try again." });
-    }
-
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    return res.json({ image: `data:${contentType};base64,${buffer.toString("base64")}` });
   } catch (err) {
-    console.error("Quantum image generation error:", err);
-    if (err && err.name === "AbortError") {
-      return res.status(504).json({ error: "Image generation took too long. Please try again." });
-    }
-    return res.status(500).json({ error: "Image generation failed. Check your Vercel function logs for details." });
+    console.error("Image generation error:", err);
+
+    return res.status(err.name === "AbortError" ? 504 : 500).json({
+      error: err.name === "AbortError"
+        ? "Image generation timed out."
+        : "Image generation failed."
+    });
+
+  } finally {
+    clearTimeout(timeout);
   }
 });
+
 
 // Export the Express app for Vercel serverless and keep local Node support.
 module.exports = app;
