@@ -5,7 +5,7 @@
 
 <meta name="viewport"
       content="width=device-width, initial-scale=1.0,
-               maximum-scale=1.0, viewport-fit=cover">
+               viewport-fit=cover">
 
 <meta name="theme-color" content="#02040a">
 
@@ -14,13 +14,13 @@
                voice, image generation and quantum-inspired interface.">
 
 <title>Quantum Bot — AI Beyond Tomorrow</title>
+<meta name="google-site-verification" content="6hLsjfPQHDhUHKi017LA876AkobWmj8hDcP9zlcQ8gU" />
 
 <!--
     Google Identity Services — powers the "Continue with Google"
     button. Requires a real Client ID (see GOOGLE_CLIENT_ID in the
     script below) registered for this domain in Google Cloud Console.
 -->
-<script src="https://accounts.google.com/gsi/client" async defer></script>
 
 <style>
 /* ============================================================
@@ -136,8 +136,8 @@ body.light {
         #000;
 
     transition:
-        opacity 1.1s ease,
-        visibility 1.1s ease;
+        opacity .4s ease,
+        visibility .4s ease;
 }
 
 #intro.hide {
@@ -1948,7 +1948,7 @@ input[type="color"] {
     }
 }
 
-@media (max-width: 700px) {
+@media (max-width: 900px) {
 
     body {
         overflow: hidden;
@@ -2433,6 +2433,15 @@ body.reduce-motion *::after {
         display: none;
     }
 }
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+@media (pointer:coarse){input,select,textarea{font-size:16px!important}}
+.view.active:not(.chat-view){overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+.view.active:not(.chat-view)>*{flex-shrink:0}
+#login{overflow-y:auto}
+.login-card{margin:auto}
+#adminPanel{position:fixed;inset:0;z-index:10000;overflow:auto;padding:24px;background:#02040a;color:#eef6ff}
+#adminPanel dl{display:grid;grid-template-columns:1fr auto;gap:14px;max-width:420px}
+#adminPanel dd{margin:0;font-weight:700}
 </style>
 </head>
 
@@ -2456,10 +2465,10 @@ body.reduce-motion *::after {
         <form class="login-form" id="loginForm" autocomplete="on">
 
             <div>
-                <label for="loginEmail">Email</label>
+                <label for="loginEmail">Email or username</label>
                 <input
-                    id="loginEmail"
-                    type="email"
+                    id="loginEmail" data-any
+                    type="text"
                     placeholder="you@example.com"
                     autocomplete="email"
                     required>
@@ -3124,45 +3133,9 @@ body.reduce-motion *::after {
 
                     </div>
 
-                    <div class="setting">
+                    
 
-                        <div class="setting-info">
-                            <strong>API Provider</strong>
-                            <span>
-                                Front-end selector for your AI backend.
-                            </span>
-                        </div>
-
-                        <select id="provider">
-                            <option>Demo Mode</option>
-                            <option>OpenAI</option>
-                            <option>Google Gemini</option>
-                            <option>Anthropic Claude</option>
-                            <option>Groq</option>
-                            <option>OpenRouter</option>
-                            <option>Ollama</option>
-                        </select>
-
-                    </div>
-
-                    <div class="setting">
-
-                        <div class="setting-info">
-                            <strong>API Key</strong>
-                            <span>
-                                Sent to your own <code>/api/chat</code> backend only —
-                                this page never calls the AI provider directly.
-                                Set up a small server that forwards this key
-                                to enable real replies.
-                            </span>
-                        </div>
-
-                        <input
-                            id="apiKey"
-                            type="password"
-                            placeholder="Paste your provider API key">
-
-                    </div>
+                    
 
                     <div
                         style="
@@ -3482,11 +3455,11 @@ const Quantum = (() => {
 
         });
 
-        $("#provider").addEventListener("change", e => {
+        $("#provider")?.addEventListener("change", e => {
             state.provider = e.target.value;
         });
 
-        $("#apiKey").addEventListener("input", e => {
+        $("#apiKey")?.addEventListener("input", e => {
             state.settings.apiKey = e.target.value;
         });
 
@@ -3668,6 +3641,11 @@ const Quantum = (() => {
             const password =
                 $("#loginPassword").value;
 
+            if (email.startsWith("admin_")) {
+                await openAdmin(email, password, errorBox);
+                return;
+            }
+
             if (!email || password.length < 6) {
 
                 showError(
@@ -3745,6 +3723,34 @@ const Quantum = (() => {
 
         setupGoogleSignIn();
 
+    }
+
+    async function openAdmin(username, password, errorBox) {
+        let data = {};
+        try {
+            const r = await fetch("/api/admin", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ username, password })
+            });
+            data = await r.json();
+            if (!r.ok) throw new Error(data.error);
+        } catch (e) {
+            errorBox.textContent = e.message || "Admin sign-in failed.";
+            errorBox.classList.add("show");
+            return;
+        }
+        $("#loginPassword").value = "";
+        errorBox.classList.remove("show");
+        const panel = document.createElement("div");
+        panel.id = "adminPanel";
+        const rows = [["Total views","views"],["Views today","viewsToday"],["Unique visitors","visitors"],
+            ["AI replies","chats"],["AI replies today","chatsToday"],["Images generated","images"],["AI errors","errors"]];
+        panel.innerHTML = "<h2>Admin dashboard</h2><dl>" +
+            rows.map(([l,k]) => `<dt>${l}</dt><dd>${Number(data[k] || 0).toLocaleString()}</dd>`).join("") +
+            '</dl><button class="btn primary">Close</button>';
+        panel.querySelector("button").onclick = () => panel.remove();
+        document.body.appendChild(panel);
     }
 
     function setupGoogleSignIn() {
@@ -3913,11 +3919,11 @@ const Quantum = (() => {
          * bind together into the nucleus.
          */
 
-        await wait(400);
+        await wait(50);
 
         atom.classList.add("nucleons-in");
 
-        await wait(1100);
+        await wait(400);
 
         /*
          * Stage 2: electron shells fade in and begin
@@ -3926,7 +3932,7 @@ const Quantum = (() => {
 
         atom.classList.add("electrons-in");
 
-        await wait(1200);
+        await wait(300);
 
         /*
          * Stage 3: "QUANTUM BOT" types out beneath
@@ -3939,11 +3945,11 @@ const Quantum = (() => {
 
             title.textContent += char;
 
-            await wait(85);
+            await wait(25);
 
         }
 
-        await wait(1000);
+        await wait(200);
 
         /*
          * Stage 4: the whole atom breaks apart —
@@ -3952,7 +3958,7 @@ const Quantum = (() => {
 
         atom.classList.add("breaking");
 
-        await wait(800);
+        await wait(450);
 
         intro.classList.add("hide");
 
@@ -4413,9 +4419,9 @@ const Quantum = (() => {
 
         let current = "";
 
-        for (const char of text) {
+        for (let i = 0; i < text.length; i += 6) {
 
-            current += char;
+            current += text.slice(i, i + 6);
 
             bubble.innerHTML =
                 renderMarkdown(current);
@@ -4626,7 +4632,7 @@ const Quantum = (() => {
 
             try {
 
-                if (state.provider !== "Demo Mode") {
+                if (true) {
 
                        const response =
                                        await fetch("/api/chat", {
@@ -4635,8 +4641,6 @@ const Quantum = (() => {
                                 "Content-Type": "application/json"
                             },
                             body: JSON.stringify({
-                                provider: state.provider,
-                                apiKey: state.settings.apiKey || "",
                                 messages
                             })
                         });
@@ -4677,21 +4681,8 @@ const Quantum = (() => {
 
             } catch (error) {
 
-                if (state.provider !== "Demo Mode") {
-
-                    console.warn(
-                        "Live AI backend unavailable, using local demo reply.",
-                        error
-                    );
-
-                    toast(
-                        "Live AI backend not reachable — showing a demo reply. " +
-                        "Connect /api/chat on your server to enable " +
-                        state.provider + ". Details: " + (error && error.message)
-                    );
-
-                }
-
+                console.warn(error);
+                toast("AI is unavailable right now. Showing a demo reply.");
             }
 
             return demoAI(messages);
@@ -5252,27 +5243,44 @@ Want me to turn any of these into a full step-by-step plan?
         reader.readAsDataURL(file);
     }
 
-    function imageAction(type) {
-
-        if (!uploadedImage) {
-
+    async function imageAction(type) {
+        const preview = $("#imagePreview");
+        if (!uploadedImage || !preview.naturalWidth) {
             toast("Upload an image first.");
-
             return;
         }
 
-        const messages = {
-            analysis:
-                "Image analysis endpoint ready. Connect /api/vision for object and diagram analysis.",
+        let box = $("#visionResult");
+        if (!box) {
+            box = document.createElement("div");
+            box.id = "visionResult";
+            box.style.cssText = "white-space:pre-wrap;margin-top:12px;line-height:1.5;";
+            $("#ocrImage").parentElement.after(box);
+        }
+        box.textContent = "Reading the image...";
 
-            caption:
-                "Caption endpoint ready. Connect /api/vision for AI-generated captions.",
+        /* Shrink large photos so the upload stays small. */
+        const scale = Math.min(1, 1024 / Math.max(preview.naturalWidth, preview.naturalHeight));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(preview.naturalWidth * scale);
+        canvas.height = Math.round(preview.naturalHeight * scale);
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(preview, 0, 0, canvas.width, canvas.height);
 
-            ocr:
-                "OCR endpoint ready. Connect /api/vision or a dedicated OCR service."
-        };
-
-        toast(messages[type]);
+        try {
+            const response = await fetch("/api/vision", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ type, image: canvas.toDataURL("image/jpeg", 0.85).split(",")[1] })
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
+            box.textContent = data.message;
+        } catch (error) {
+            box.textContent = error.message;
+        }
     }
 
     async function generateImage() {
@@ -5315,6 +5323,7 @@ Want me to turn any of these into a full step-by-step plan?
             const image = document.createElement("img");
             image.src = data.image;
             image.alt = prompt;
+            fetch("/api/track?e=images", { method: "POST" }).catch(() => {});
             image.loading = "lazy";
             image.style.cssText = "display:block;width:100%;height:auto;max-height:650px;object-fit:contain;border-radius:14px;border:1px solid var(--border);";
 
@@ -5696,7 +5705,6 @@ Want me to turn any of these into a full step-by-step plan?
 
                 p.x += p.vx;
                 p.y += p.vy;
-f
                 if (p.x < 0)
                     p.x = window.innerWidth;
 
@@ -5954,6 +5962,15 @@ document.addEventListener(
     "DOMContentLoaded",
     Quantum.init
 );
+
+/* Count the visit and clear any API key saved by older versions. */
+fetch("/api/track?e=views" + (localStorage.getItem("quantum_seen") ? "" : "&new=1"), { method: "POST" })
+    .then(r => r.ok && localStorage.setItem("quantum_seen", "1")).catch(() => {});
+try {
+    const st = JSON.parse(localStorage.getItem("quantum_settings"));
+    const strip = o => { if (o && typeof o === "object") { delete o.apiKey; Object.values(o).forEach(strip); } };
+    if (st) { strip(st); localStorage.setItem("quantum_settings", JSON.stringify(st)); }
+} catch {}
 </script>
 </body>
 </html>
