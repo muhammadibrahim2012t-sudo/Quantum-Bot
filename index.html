@@ -5460,8 +5460,7 @@ Want me to turn any of these into a full step-by-step plan?
 
         loadVoices();
 
-        speechSynthesis.onvoiceschanged =
-            loadVoices;
+        if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = loadVoices;
 
         $("#testVoice").addEventListener(
             "click",
@@ -5498,6 +5497,8 @@ Want me to turn any of these into a full step-by-step plan?
     }
 
     function loadVoices() {
+
+        if (!("speechSynthesis" in window)) return;
 
         state.voices =
             speechSynthesis.getVoices();
