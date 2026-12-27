@@ -9,108 +9,93 @@ export default async function handler(req, res) {
   }
 
   try {
-    const apiKeys = [
-      process.env.GEMINI_API_KEY,
-      process.env.GEMINI_API_KEY_2
-    ].filter(Boolean);
+    const apiKey = process.env.XAI_API_KEY;
+    const model = process.env.XAI_MODEL || "grok-4.7";
 
-    if (apiKeys.length === 0) {
+    if (!apiKey) {
       return res.status(500).json({
-        error: "No Gemini API keys configured."
+        error: "Grok API key is missing."
       });
     }
 
-    const messages = (req.body?.messages || []).slice(-20);
-
-    const contents = messages
-      .filter((m) => m.role !== "system")
+    const messages = (req.body?.messages || [])
+      .slice(-15)
       .map((m) => ({
-        role: m.role === "user" ? "user" : "model",
-        parts: [{
-          text: String(m.content ?? m.text ?? "").slice(0, 8000)
-        }]
+        role: ["system", "user", "assistant"].includes(m.role)
+          ? m.role
+          : "user",
+        content: String(m.content ?? m.text ?? "").slice(0, 5000)
       }));
 
-    if (!contents.length) {
+    if (!messages.some(m => m.role === "user")) {
       return res.status(400).json({
         error: "No message."
       });
     }
 
-    const model =
-      process.env.GEMINI_MODEL || "gemini-flash-latest";
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
 
-    let lastError = "All Gemini API keys failed.";
+    let response;
 
-    for (const apiKey of apiKeys) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const response = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "x-goog-api-key": apiKey
-              },
-              body: JSON.stringify({ contents })
-            }
-          );
-
-          const data = await response.json().catch(() => ({}));
-
-          const message = data.candidates?.[0]?.content?.parts
-            ?.map((p) => p.text || "")
-            .join("");
-
-          if (response.ok && message?.trim()) {
-            await count("chats");
-            return res.json({
-              message: message.trim()
-            });
-          }
-
-          lastError =
-            data.error?.message || "Gemini returned an empty response.";
-
-          console.error("Gemini request failed:", {
-            status: response.status,
-            model
-          });
-
-          // Retry only temporary server overloads.
-          if (
-            response.status !== 429 &&
-            response.status < 500
-          ) {
-            break;
-          }
-
-          if (attempt === 0) {
-            await new Promise(resolve =>
-              setTimeout(resolve, 1000)
-            );
-          }
-        } catch (error) {
-          lastError = error.message;
-          break;
+    try {
+      response = await fetch(
+        "https://api.x.ai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            model,
+            messages,
+            max_completion_tokens: 1024,
+            stream: false
+          }),
+          signal: controller.signal
         }
-      }
+      );
+    } finally {
+      clearTimeout(timeout);
     }
 
-    await count("errors");
+    const data = await response.json().catch(() => ({}));
 
-    return res.status(502).json({
-      error: lastError
+    const message =
+      data.choices?.[0]?.message?.content;
+
+    if (!response.ok || typeof message !== "string" || !message.trim()) {
+      await count("errors");
+
+      console.error("Grok API error:", {
+        status: response.status,
+        message: data.error?.message || "Empty response",
+        model
+      });
+
+      return res.status(502).json({
+        error: data.error?.message || "Grok returned an empty response."
+      });
+    }
+
+    await count("chats");
+
+    return res.json({
+      message: message.trim()
     });
 
   } catch (error) {
-    console.error("Chat endpoint error:", error.message);
+    console.error("Grok server error:", error.message);
 
     await count("errors");
 
-    return res.status(500).json({
-      error: "Internal AI server error."
+    return res.status(
+      error.name === "AbortError" ? 504 : 500
+    ).json({
+      error: error.name === "AbortError"
+        ? "Grok took too long to respond. Please try again."
+        : "Internal AI server error."
     });
   }
 }
